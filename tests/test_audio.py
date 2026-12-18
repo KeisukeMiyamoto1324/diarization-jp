@@ -64,7 +64,7 @@ async def _verify_downloads() -> None:
                 title=None,
                 description=None,
                 audio_url=str(server.make_url(f"/{name}")) if name != "missing-url" else None,
-                duration_seconds=None,
+                duration_seconds=1,
             )
             for name in ids
         )
@@ -92,7 +92,7 @@ def test_downloads_run_in_parallel_and_skip_failures() -> None:
     asyncio.run(_verify_downloads())
 
 
-def test_duration_over_two_hours_is_skipped_before_download() -> None:
+def test_missing_duration_and_over_two_hours_are_skipped_before_download() -> None:
     async def verify() -> None:
         requested: list[str] = []
         audio_bytes = _wav_bytes()
@@ -109,9 +109,10 @@ def test_duration_over_two_hours_is_skipped_before_download() -> None:
             skipped: list[AudioRecord] = []
             async with aclosing(iter_downloaded_audio(records, on_skip=skipped.append)) as downloads:
                 results = {audio.record.id async for audio in downloads}
-            assert results == {"exact-limit", "unknown"}
-            assert sorted(requested) == ["exact-limit", "unknown"]
-            assert [record.id for record in skipped] == ["too-long"]
+            assert results == {"exact-limit"}
+            assert requested == ["exact-limit"]
+            assert len(skipped) == 2
+            assert {record.id for record in skipped} == {"too-long", "unknown"}
 
     asyncio.run(verify())
 
@@ -138,7 +139,7 @@ def test_downloads_continue_while_decoder_is_busy(monkeypatch: MonkeyPatch) -> N
         app = web.Application()
         app.router.add_get("/{name}", serve)
         async with TestServer(app) as server:
-            records = [AudioRecord(name, None, None, None, None, str(server.make_url(f"/{name}")), None) for name in ("first", "second", "later")]
+            records = [AudioRecord(name, None, None, None, None, str(server.make_url(f"/{name}")), 1) for name in ("first", "second", "later")]
 
             async def consume() -> set[str | None]:
                 async with aclosing(iter_downloaded_audio(records, concurrency=1, decode_workers=1)) as downloads:

@@ -83,7 +83,7 @@ def _decode_audio(data: bytes) -> NDArray[np.float32]:
 
 async def _download_audio(session: ClientSession, record: AudioRecord, *, on_skip: Callable[[AudioRecord], None] | None) -> _CompressedAudio | None:
     try:
-        if record.audio_url and (record.duration_seconds is None or record.duration_seconds <= MAX_AUDIO_SECONDS):
+        if record.audio_url and record.duration_seconds is not None and record.duration_seconds <= MAX_AUDIO_SECONDS:
             async with session.get(record.audio_url, raise_for_status=True) as response:
                 return _CompressedAudio(record=record, data=await response.read())
     except (ClientError, OSError, RuntimeError, ValueError, OverflowError):
