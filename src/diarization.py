@@ -2,6 +2,8 @@ import asyncio
 import json
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import asdict, dataclass
+from functools import partial
+from itertools import batched
 
 from aiostream import stream
 from nemotron_diarization import PCM, Diarizer, SpeakerSegment
@@ -10,6 +12,8 @@ from .audio import DownloadedAudio
 from .dataset import AudioRecord
 
 BATCH_SIZE = 16
+WINDOW_SIZE = 2 * BATCH_SIZE
+WINDOW_BYTES = 3 * 1024**3
 
 
 @dataclass
@@ -21,12 +25,46 @@ class DiarizedAudio:
         return json.dumps({"id": self.record.id, "segments": [asdict(segment) for segment in self.segments]})
 
 
+async def _audio_windows(audios: AsyncIterable[DownloadedAudio]) -> AsyncIterator[list[DownloadedAudio]]:
+    window: list[DownloadedAudio] = []
+    window_bytes = 0
+    async with stream.iterate(audios).stream() as source:
+        async for audio in source:
+            size = audio.waveform.nbytes
+            if window and window_bytes + size > WINDOW_BYTES:
+                yield window
+                window = []
+                window_bytes = 0
+            window.append(audio)
+            window_bytes += size
+            if len(window) == WINDOW_SIZE:
+                yield window
+                window = []
+                window_bytes = 0
+    if window:
+        yield window
+
+
+def _diarize_window(diarizer: Diarizer, window: list[DownloadedAudio]) -> list[DiarizedAudio]:
+    ordered = sorted(window, key=lambda audio: audio.waveform.size / audio.sample_rate, reverse=True)
+    diarized = []
+    for batch in batched(ordered, BATCH_SIZE):
+        pcm = [PCM(samples=audio.waveform, sample_rate=audio.sample_rate) for audio in batch]
+        segments = diarizer.diarize_batch(pcm)
+        diarized.extend(DiarizedAudio(record=audio.record, segments=result) for audio, result in zip(batch, segments, strict=True))
+    return diarized
+
+
+async def _diarize_on_gpu(diarizer: Diarizer, gpu: asyncio.Lock, window: list[DownloadedAudio]) -> list[DiarizedAudio]:
+    async with gpu:
+        return await asyncio.to_thread(_diarize_window, diarizer, window)
+
+
 async def iter_diarized_audio(audios: AsyncIterable[DownloadedAudio]) -> AsyncIterator[DiarizedAudio]:
-    batches = stream.chunks(audios, BATCH_SIZE)
-    async with batches.stream() as chunks:
-        diarizer = await asyncio.to_thread(Diarizer.from_pretrained, precision="fp16", max_batch_size=BATCH_SIZE)
-        async for batch in chunks:
-            pcm = [PCM(samples=audio.waveform, sample_rate=audio.sample_rate) for audio in batch]
-            results = await asyncio.to_thread(diarizer.diarize_batch, pcm)
-            for audio, segments in zip(batch, results, strict=True):
-                yield DiarizedAudio(record=audio.record, segments=segments)
+    diarizer = await asyncio.to_thread(Diarizer.from_pretrained, precision="fp16", max_batch_size=BATCH_SIZE)
+    process_window = partial(_diarize_on_gpu, diarizer, asyncio.Lock())
+    windows = stream.map(_audio_windows(audios), process_window, task_limit=2)
+    async with windows.stream() as results:
+        async for window in results:
+            for result in window:
+                yield result
