@@ -1,0 +1,7 @@
+aiohttp>=3.10,<4
+huggingface-hub>=2.4,<3
+numpy>=2,<3
+pyarrow
+python-dotenv
+torch~=2.11.0
+torchcodec~=0.12.0

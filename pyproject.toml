@@ -17,3 +17,6 @@ reportUndefinedVariable = "error"
 reportUnboundVariable = "error"
 reportPossiblyUnboundVariable = "error"
 reportDuplicateImport = "error"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
