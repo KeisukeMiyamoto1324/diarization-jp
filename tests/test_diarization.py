@@ -1,14 +1,17 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
 import numpy as np
+import pyarrow.parquet as pq
 from nemotron_diarization import PCM, SpeakerSegment
 from pytest import MonkeyPatch
 
+from src import output
 from src.audio import DownloadedAudio
 from src.dataset import AudioRecord
 from src.diarization import Diarizer, iter_diarized_audio
@@ -34,7 +37,8 @@ def test_diarization_batches_and_preserves_record_mapping(monkeypatch: MonkeyPat
         results = [result async for result in iter_diarized_audio(inputs())]
         assert [result.record for result in results] == [audio.record for audio in reversed(audios)]
         assert {result.record.id: result.segments for result in results}["12"] == [SpeakerSegment(speaker=0, start=0.0, end=0.12)]
-        assert json.loads(results[-1].to_json()) == {"id": "0", "segments": []}
+        assert results[-1].record.id == "0"
+        assert results[-1].segments == []
 
     asyncio.run(verify())
     load_model.assert_called_once_with(precision="fp16", max_batch_size=16)
@@ -80,16 +84,19 @@ def test_saves_successful_rows_around_an_inference_failure(monkeypatch: MonkeyPa
     diarizer = Mock()
     diarizer.diarize_batch.side_effect = infer
     monkeypatch.setattr(Diarizer, "from_pretrained", Mock(return_value=diarizer))
+    monkeypatch.setattr(output, "ROW_GROUP_SIZE", 2)
+
+    records = [AudioRecord(str(index), "番組", "https://example.com/feed", f"エピソード {index}", None, f"https://example.com/{index}.wav", 20 + index) for index in range(4)]
 
     async def inputs() -> AsyncIterator[DownloadedAudio]:
-        for index in range(3):
-            record = AudioRecord(str(index), None, None, None, None, None, None)
+        for index, record in enumerate(records):
             yield DownloadedAudio(record, np.full(320, index, dtype=np.float32))
 
     path = asyncio.run(save_diarization_results(iter_diarized_audio(inputs()), tmp_path / "outputs"))
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert rows == [
-        {"id": "0", "segments": [{"speaker": 0, "start": 0.0, "end": 0.02}]},
-        {"id": "2", "segments": []},
-    ]
-    assert all(list(row) == ["id", "segments"] for row in rows)
+    with pq.ParquetFile(path) as parquet:
+        assert [parquet.metadata.row_group(index).num_rows for index in range(parquet.num_row_groups)] == [2, 1]
+        table = parquet.read()
+    assert table.column_names == ["id", "segments", "channel_title", "rss_feed_url", "title", "description", "audio_url", "duration_seconds"]
+    assert table.drop(["segments"]).to_pylist() == [asdict(records[index]) for index in (0, 2, 3)]
+    speech = [{"speaker": 0, "start": 0.0, "end": 0.02}]
+    assert [json.loads(value) for value in table["segments"].to_pylist()] == [speech, [], speech]

@@ -1,8 +1,7 @@
 import asyncio
-import json
 import logging
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import partial
 from itertools import batched
 
@@ -22,9 +21,6 @@ logger = logging.getLogger(__name__)
 class DiarizedAudio:
     record: AudioRecord
     segments: list[SpeakerSegment]
-
-    def to_json(self) -> str:
-        return json.dumps({"id": self.record.id, "segments": [asdict(segment) for segment in self.segments]})
 
 
 async def _audio_windows(audios: AsyncIterable[DownloadedAudio]) -> AsyncIterator[list[DownloadedAudio]]:
