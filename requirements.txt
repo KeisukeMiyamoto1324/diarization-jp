@@ -1,6 +1,7 @@
 aiohttp>=3.10,<4
 aiostream>=0.7,<0.8
 huggingface-hub>=2.4,<3
+nemotron-diarization-trt @ git+https://github.com/KeisukeMiyamoto1324/nemotron-diarization-trt.git@edcdcbdb1104b5a48cd54c8f1dce4f0407739dde
 numpy>=2,<3
 pyarrow
 python-dotenv
