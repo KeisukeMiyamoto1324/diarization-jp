@@ -15,7 +15,7 @@ from src import output
 from src.audio import DownloadedAudio
 from src.dataset import AudioRecord
 from src.diarization import Diarizer, iter_diarized_audio
-from src.output import save_diarization_results
+from src.output import result_row, write_parquet
 from src.progress import DiarizationProgress
 
 
@@ -97,8 +97,19 @@ def test_saves_speaker_counts_and_skips_silent_and_failed_rows(monkeypatch: Monk
             yield DownloadedAudio(record, np.full(320, index, dtype=np.float32))
 
     progress = DiarizationProgress(total_rows=10)
-    results = iter_diarized_audio(inputs(), on_skip=progress.skip)
-    path = asyncio.run(save_diarization_results(progress.track_results(results), tmp_path / "outputs"))
+
+    def skip(record: AudioRecord) -> None:
+        assert record.id in {"1", "2"}
+        progress.skip(1)
+
+    async def collect() -> list[dict[str, str | int | None]]:
+        rows = []
+        async for result in iter_diarized_audio(inputs(), on_skip=skip):
+            rows.append(result_row(result))
+            progress.success()
+        return rows
+
+    path = write_parquet(asyncio.run(collect()), tmp_path / "output.parquet")
     assert progress.tasks[0].completed == 5
     assert progress.tasks[0].fields == {"successful": 3, "skipped": 2}
     progress.finish()

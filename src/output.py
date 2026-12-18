@@ -1,6 +1,7 @@
 import json
-from collections.abc import AsyncIterable
+from collections.abc import Iterable
 from dataclasses import asdict
+from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -25,21 +26,26 @@ OUTPUT_SCHEMA = pa.schema(
 )
 
 
-async def save_diarization_results(results: AsyncIterable[DiarizedAudio], output_dir: Path) -> Path:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    pending: list[dict[str, str | int | None]] = []
-    with NamedTemporaryFile(dir=output_dir, prefix="diarization-", suffix=".parquet", delete=False) as output:
-        with pq.ParquetWriter(output, OUTPUT_SCHEMA, compression="zstd") as writer:
-            try:
-                async for result in results:
-                    row = asdict(result.record)
-                    row["segments"] = json.dumps([asdict(segment) for segment in result.segments])
-                    row["speaker_count"] = len({segment.speaker for segment in result.segments})
-                    pending.append(row)
-                    if len(pending) == ROW_GROUP_SIZE:
-                        batch, pending = pending, []
-                        writer.write_table(pa.Table.from_pylist(batch, schema=OUTPUT_SCHEMA))
-            finally:
-                if pending:
-                    writer.write_table(pa.Table.from_pylist(pending, schema=OUTPUT_SCHEMA))
-        return Path(output.name)
+def result_row(result: DiarizedAudio) -> dict[str, str | int | None]:
+    row = asdict(result.record)
+    row["segments"] = json.dumps([asdict(segment) for segment in result.segments])
+    row["speaker_count"] = len({segment.speaker for segment in result.segments})
+    return row
+
+
+def write_parquet(rows: Iterable[dict[str, str | int | None]], output_path: Path, *, replace_existing: bool = False) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp", delete=False) as output:
+        temporary_path = Path(output.name)
+        try:
+            with pq.ParquetWriter(output, OUTPUT_SCHEMA, compression="zstd") as writer:
+                for batch in batched(rows, ROW_GROUP_SIZE):
+                    writer.write_table(pa.Table.from_pylist(list(batch), schema=OUTPUT_SCHEMA))
+            output.close()
+            if replace_existing:
+                temporary_path.replace(output_path)
+            else:
+                output_path.hardlink_to(temporary_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    return output_path

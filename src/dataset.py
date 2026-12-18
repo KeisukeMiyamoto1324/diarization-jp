@@ -26,16 +26,20 @@ def iter_audio_records(dataset_dir: Path) -> Iterator[AudioRecord]:
 
 
 def load_audio_records(env_path: Path) -> Iterator[AudioRecord]:
+    return iter_audio_records(load_dataset_snapshot(env_path))
+
+
+def load_dataset_snapshot(env_path: Path, revision: str | None = None) -> Path:
     token = dotenv_values(env_path)["HF_TOKEN"]
     if not token:
         raise ValueError("HF_TOKEN is empty in .env")
 
-    dataset_dir = Path(
+    return Path(
         snapshot_download(
             repo_id="KeisukeMiyamoto/ja-audio-url-list",
             repo_type="dataset",
+            revision=revision,
             allow_patterns="*.parquet",
             token=token,
         )
     )
-    return iter_audio_records(dataset_dir)

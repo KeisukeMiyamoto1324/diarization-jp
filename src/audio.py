@@ -80,38 +80,38 @@ def _decode_audio(data: bytes) -> NDArray[np.float32]:
     return waveform
 
 
-async def _download_audio(session: ClientSession, record: AudioRecord) -> _CompressedAudio | None:
-    if not record.audio_url:
-        return None
-
+async def _download_audio(session: ClientSession, record: AudioRecord, *, on_skip: Callable[[AudioRecord], None] | None) -> _CompressedAudio | None:
     try:
-        async with session.get(record.audio_url, raise_for_status=True) as response:
-            data = await response.read()
+        if record.audio_url:
+            async with session.get(record.audio_url, raise_for_status=True) as response:
+                return _CompressedAudio(record=record, data=await response.read())
     except (ClientError, OSError, RuntimeError, ValueError, OverflowError):
-        return None
-    return _CompressedAudio(record=record, data=data)
+        pass
+    if on_skip is not None:
+        on_skip(record)
+    return None
 
 
-async def _decode_download(audio: _CompressedAudio) -> DownloadedAudio | None:
+async def _decode_download(audio: _CompressedAudio, *, on_skip: Callable[[AudioRecord], None] | None) -> DownloadedAudio | None:
     try:
         waveform = await asyncio.to_thread(_decode_audio, audio.data)
     except (AssertionError, OSError, RuntimeError, ValueError, OverflowError):
+        if on_skip is not None:
+            on_skip(audio.record)
         return None
     return DownloadedAudio(record=audio.record, waveform=waveform)
 
 
-async def _fill_download_buffer(records: Iterable[AudioRecord], concurrency: int, buffer: _DownloadBuffer, on_skip: Callable[[int], None] | None) -> None:
+async def _fill_download_buffer(records: Iterable[AudioRecord], concurrency: int, buffer: _DownloadBuffer, on_skip: Callable[[AudioRecord], None] | None) -> None:
     timeout = ClientTimeout(total=300, connect=10, sock_read=30)
     try:
         connector = TCPConnector(limit=concurrency, limit_per_host=8)
         async with ClientSession(connector=connector, timeout=timeout) as session:
-            downloads = stream.map(stream.iterate(records), partial(_download_audio, session), ordered=False, task_limit=concurrency)
+            downloads = stream.map(stream.iterate(records), partial(_download_audio, session, on_skip=on_skip), ordered=False, task_limit=concurrency)
             async with downloads.stream() as results:
                 async for audio in results:
                     if audio is not None:
                         await buffer.put(audio)
-                    elif on_skip is not None:
-                        on_skip(1)
     except Exception as error:
         await buffer.close(error)
     else:
@@ -124,7 +124,7 @@ def _prioritize_long_recordings(records: Iterable[AudioRecord]) -> Iterable[Audi
 
 
 async def iter_downloaded_audio(
-    records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 7, on_skip: Callable[[int], None] | None = None
+    records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 7, on_skip: Callable[[AudioRecord], None] | None = None
 ) -> AsyncIterator[DownloadedAudio]:
     if concurrency < 1 or decode_workers < 1:
         raise ValueError("concurrency and decode_workers must be positive")
@@ -132,13 +132,11 @@ async def iter_downloaded_audio(
     buffer = _DownloadBuffer(max_items=concurrency, max_bytes=DOWNLOAD_BUFFER_BYTES)
     producer = asyncio.create_task(_fill_download_buffer(_prioritize_long_recordings(records), concurrency, buffer, on_skip))
     try:
-        decoded = stream.map(buffer, _decode_download, ordered=False, task_limit=decode_workers)
+        decoded = stream.map(buffer, partial(_decode_download, on_skip=on_skip), ordered=False, task_limit=decode_workers)
         async with decoded.stream() as results:
             async for audio in results:
                 if audio is not None:
                     yield audio
-                elif on_skip is not None:
-                    on_skip(1)
     finally:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)

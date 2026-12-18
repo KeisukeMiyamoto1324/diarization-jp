@@ -1,31 +1,37 @@
 import asyncio
-from contextlib import aclosing
-from itertools import islice
+import sys
 from pathlib import Path
+from sqlite3 import DatabaseError
 
-from dotenv import load_dotenv
+from src.cli import parse_cli_args
+from src.runner import run_diarization
 
-from src.audio import iter_downloaded_audio
-from src.dataset import load_audio_records
-from src.diarization import iter_diarized_audio
-from src.output import save_diarization_results
-from src.progress import DiarizationProgress
-
-MAX_INPUT_ROWS = 200000
+MAX_INPUT_ROWS = 300_000
+PROJECT_DIR = Path(__file__).resolve().parent
 
 
-async def main() -> None:
-    project_dir = Path(__file__).parent
-    env_path = project_dir / ".env"
-    load_dotenv(env_path, override=True)
-    with DiarizationProgress(MAX_INPUT_ROWS) as progress:
-        records = islice(load_audio_records(env_path), MAX_INPUT_ROWS)
-        audios = iter_downloaded_audio(records, on_skip=progress.skip)
-        async with aclosing(iter_diarized_audio(audios, on_skip=progress.skip)) as results:
-            output_path = await save_diarization_results(progress.track_results(results), project_dir / "outputs")
-        progress.finish()
-    print(output_path)
+def main() -> None:
+    options = parse_cli_args(PROJECT_DIR / "outputs", MAX_INPUT_ROWS)
+    try:
+        path = asyncio.run(
+            run_diarization(
+                PROJECT_DIR / ".env",
+                options.output_path,
+                options.checkpoint_path,
+                options.max_rows,
+                resume=options.resume,
+                replace_existing=options.replace_existing,
+            )
+        )
+    except BlockingIOError as error:
+        raise SystemExit(f"Checkpoint is already in use: {options.checkpoint_path} ({error})") from error
+    except (DatabaseError, OSError, ValueError) as error:
+        raise SystemExit(str(error)) from error
+    except KeyboardInterrupt:
+        print(f"Interrupted. Resume with --resume {str(options.checkpoint_path)!r}", file=sys.stderr)
+        raise SystemExit(130) from None
+    print(path)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
