@@ -52,7 +52,7 @@ def _diarize_batch(diarizer: Diarizer, batch: tuple[DownloadedAudio, ...]) -> It
             logger.warning("Diarization failed for id=%r: %s", batch[0].record.id, error)
             return
     else:
-        yield from (DiarizedAudio(record=audio.record, segments=result) for audio, result in zip(batch, segments, strict=True))
+        yield from (DiarizedAudio(record=audio.record, segments=result) for audio, result in zip(batch, segments, strict=True) if result)
         return
 
     midpoint = len(batch) // 2

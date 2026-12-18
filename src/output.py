@@ -14,6 +14,7 @@ OUTPUT_SCHEMA = pa.schema(
     [
         ("id", pa.string()),
         ("segments", pa.string()),
+        ("speaker_count", pa.int64()),
         ("channel_title", pa.string()),
         ("rss_feed_url", pa.string()),
         ("title", pa.string()),
@@ -33,6 +34,7 @@ async def save_diarization_results(results: AsyncIterable[DiarizedAudio], output
                 async for result in results:
                     row = asdict(result.record)
                     row["segments"] = json.dumps([asdict(segment) for segment in result.segments])
+                    row["speaker_count"] = len({segment.speaker for segment in result.segments})
                     pending.append(row)
                     if len(pending) == ROW_GROUP_SIZE:
                         batch, pending = pending, []

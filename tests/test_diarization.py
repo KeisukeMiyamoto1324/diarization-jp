@@ -36,10 +36,8 @@ def test_diarization_batches_and_preserves_record_mapping(monkeypatch: MonkeyPat
 
     async def verify() -> None:
         results = [result async for result in iter_diarized_audio(inputs())]
-        assert [result.record for result in results] == [audio.record for audio in reversed(audios)]
+        assert [result.record for result in results] == [audio.record for audio in reversed(audios[1:])]
         assert {result.record.id: result.segments for result in results}["12"] == [SpeakerSegment(speaker=0, start=0.0, end=0.12)]
-        assert results[-1].record.id == "0"
-        assert results[-1].segments == []
 
     asyncio.run(verify())
     load_model.assert_called_once_with(precision="fp16", max_batch_size=16)
@@ -56,7 +54,7 @@ def test_diarization_prefetches_while_gpu_is_busy(monkeypatch: MonkeyPatch) -> N
     def infer(batch: list[PCM]) -> list[list[SpeakerSegment]]:
         inference_started.set()
         assert prefetched.wait(timeout=5)
-        return [[] for _ in batch]
+        return [[SpeakerSegment(speaker=0, start=0.0, end=0.02)] for _ in batch]
 
     diarizer = Mock()
     diarizer.diarize_batch.side_effect = infer
@@ -76,18 +74,23 @@ def test_diarization_prefetches_while_gpu_is_busy(monkeypatch: MonkeyPatch) -> N
     asyncio.run(verify())
 
 
-def test_saves_successful_rows_around_an_inference_failure(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+def test_saves_speaker_counts_and_skips_silent_and_failed_rows(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    first = SpeakerSegment(speaker=0, start=0.0, end=0.005)
+    second = SpeakerSegment(speaker=1, start=0.005, end=0.010)
+    third = SpeakerSegment(speaker=0, start=0.010, end=0.02)
+    segments_by_sample = {0: [first, second, third], 2: [], 3: [first, third], 4: [second]}
+
     def infer(batch: list[PCM]) -> list[list[SpeakerSegment]]:
         if any(pcm.samples[0] == 1 for pcm in batch):
             raise RuntimeError("unusable waveform")
-        return [[] if pcm.samples[0] == 2 else [SpeakerSegment(speaker=0, start=0.0, end=0.02)] for pcm in batch]
+        return [segments_by_sample[int(pcm.samples[0])] for pcm in batch]
 
     diarizer = Mock()
     diarizer.diarize_batch.side_effect = infer
     monkeypatch.setattr(Diarizer, "from_pretrained", Mock(return_value=diarizer))
     monkeypatch.setattr(output, "ROW_GROUP_SIZE", 2)
 
-    records = [AudioRecord(str(index), "番組", "https://example.com/feed", f"エピソード {index}", None, f"https://example.com/{index}.wav", 20 + index) for index in range(4)]
+    records = [AudioRecord(str(index), "番組", "https://example.com/feed", f"エピソード {index}", None, f"https://example.com/{index}.wav", 20 + index) for index in range(5)]
 
     async def inputs() -> AsyncIterator[DownloadedAudio]:
         for index, record in enumerate(records):
@@ -96,14 +99,14 @@ def test_saves_successful_rows_around_an_inference_failure(monkeypatch: MonkeyPa
     progress = DiarizationProgress(total_rows=10)
     results = iter_diarized_audio(inputs(), on_skip=progress.skip)
     path = asyncio.run(save_diarization_results(progress.track_results(results), tmp_path / "outputs"))
-    assert progress.tasks[0].completed == 4
-    assert progress.tasks[0].fields == {"successful": 3, "skipped": 1}
+    assert progress.tasks[0].completed == 5
+    assert progress.tasks[0].fields == {"successful": 3, "skipped": 2}
     progress.finish()
     assert progress.tasks[0].finished
     with pq.ParquetFile(path) as parquet:
         assert [parquet.metadata.row_group(index).num_rows for index in range(parquet.num_row_groups)] == [2, 1]
         table = parquet.read()
-    assert table.column_names == ["id", "segments", "channel_title", "rss_feed_url", "title", "description", "audio_url", "duration_seconds"]
-    assert table.drop(["segments"]).to_pylist() == [asdict(records[index]) for index in (0, 2, 3)]
-    speech = [{"speaker": 0, "start": 0.0, "end": 0.02}]
-    assert [json.loads(value) for value in table["segments"].to_pylist()] == [speech, [], speech]
+    assert table.column_names == ["id", "segments", "speaker_count", "channel_title", "rss_feed_url", "title", "description", "audio_url", "duration_seconds"]
+    assert table.drop(["segments", "speaker_count"]).to_pylist() == [asdict(records[index]) for index in (0, 3, 4)]
+    assert table["speaker_count"].to_pylist() == [2, 1, 1]
+    assert [json.loads(value) for value in table["segments"].to_pylist()] == [[asdict(segment) for segment in segments_by_sample[index]] for index in (0, 3, 4)]
