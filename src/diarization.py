@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from itertools import batched
@@ -68,14 +68,18 @@ def _diarize_window(diarizer: Diarizer, window: list[DownloadedAudio]) -> list[D
     return results
 
 
-async def _diarize_on_gpu(diarizer: Diarizer, gpu: asyncio.Lock, window: list[DownloadedAudio]) -> list[DiarizedAudio]:
+async def _diarize_on_gpu(diarizer: Diarizer, gpu: asyncio.Lock, window: list[DownloadedAudio], *, on_skip: Callable[[int], None] | None) -> list[DiarizedAudio]:
     async with gpu:
-        return await asyncio.to_thread(_diarize_window, diarizer, window)
+        results = await asyncio.to_thread(_diarize_window, diarizer, window)
+    skipped = len(window) - len(results)
+    if skipped and on_skip is not None:
+        on_skip(skipped)
+    return results
 
 
-async def iter_diarized_audio(audios: AsyncIterable[DownloadedAudio]) -> AsyncIterator[DiarizedAudio]:
+async def iter_diarized_audio(audios: AsyncIterable[DownloadedAudio], *, on_skip: Callable[[int], None] | None = None) -> AsyncIterator[DiarizedAudio]:
     diarizer = await asyncio.to_thread(Diarizer.from_pretrained, precision="fp16", max_batch_size=BATCH_SIZE)
-    process_window = partial(_diarize_on_gpu, diarizer, asyncio.Lock())
+    process_window = partial(_diarize_on_gpu, diarizer, asyncio.Lock(), on_skip=on_skip)
     windows = stream.map(_audio_windows(audios), process_window, task_limit=2)
     async with windows.stream() as results:
         async for window in results:

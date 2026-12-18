@@ -5,5 +5,6 @@ nemotron-diarization-trt @ git+https://github.com/KeisukeMiyamoto1324/nemotron-d
 numpy>=2,<3
 pyarrow
 python-dotenv
+rich>=14,<16
 torch~=2.11.0
 torchcodec~=0.12.0

@@ -1,6 +1,6 @@
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
 from itertools import batched
@@ -100,7 +100,7 @@ async def _decode_download(audio: _CompressedAudio) -> DownloadedAudio | None:
     return DownloadedAudio(record=audio.record, waveform=waveform)
 
 
-async def _fill_download_buffer(records: Iterable[AudioRecord], concurrency: int, buffer: _DownloadBuffer) -> None:
+async def _fill_download_buffer(records: Iterable[AudioRecord], concurrency: int, buffer: _DownloadBuffer, on_skip: Callable[[int], None] | None) -> None:
     timeout = ClientTimeout(total=300, connect=10, sock_read=30)
     try:
         connector = TCPConnector(limit=concurrency, limit_per_host=8)
@@ -110,6 +110,8 @@ async def _fill_download_buffer(records: Iterable[AudioRecord], concurrency: int
                 async for audio in results:
                     if audio is not None:
                         await buffer.put(audio)
+                    elif on_skip is not None:
+                        on_skip(1)
     except Exception as error:
         await buffer.close(error)
     else:
@@ -121,18 +123,22 @@ def _prioritize_long_recordings(records: Iterable[AudioRecord]) -> Iterable[Audi
         yield from sorted(window, key=lambda record: record.duration_seconds or 0, reverse=True)
 
 
-async def iter_downloaded_audio(records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 7) -> AsyncIterator[DownloadedAudio]:
+async def iter_downloaded_audio(
+    records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 7, on_skip: Callable[[int], None] | None = None
+) -> AsyncIterator[DownloadedAudio]:
     if concurrency < 1 or decode_workers < 1:
         raise ValueError("concurrency and decode_workers must be positive")
 
     buffer = _DownloadBuffer(max_items=concurrency, max_bytes=DOWNLOAD_BUFFER_BYTES)
-    producer = asyncio.create_task(_fill_download_buffer(_prioritize_long_recordings(records), concurrency, buffer))
+    producer = asyncio.create_task(_fill_download_buffer(_prioritize_long_recordings(records), concurrency, buffer, on_skip))
     try:
         decoded = stream.map(buffer, _decode_download, ordered=False, task_limit=decode_workers)
         async with decoded.stream() as results:
             async for audio in results:
                 if audio is not None:
                     yield audio
+                elif on_skip is not None:
+                    on_skip(1)
     finally:
         producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)

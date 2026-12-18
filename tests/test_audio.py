@@ -54,6 +54,7 @@ async def _verify_downloads() -> None:
     app.router.add_get("/{name}", serve_audio)
     ids = ["slow", *(str(index) for index in range(7)), "http-error", "decode-error", "missing-url", "later"]
     received = []
+    skipped: list[int] = []
     async with TestServer(app) as server:
         records = (
             AudioRecord(
@@ -68,7 +69,7 @@ async def _verify_downloads() -> None:
             for name in ids
         )
         try:
-            async with asyncio.timeout(15), aclosing(iter_downloaded_audio(records)) as downloads:
+            async with asyncio.timeout(15), aclosing(iter_downloaded_audio(records, on_skip=skipped.append)) as downloads:
                 async for audio in downloads:
                     assert audio.sample_rate == 16000
                     assert audio.waveform.shape == (1600,)
@@ -83,6 +84,7 @@ async def _verify_downloads() -> None:
     assert set(received) == {*ids[:8], "later"}
     assert len(received) == 9
     assert received.index("later") < received.index("slow")
+    assert skipped == [1, 1, 1]
 
 
 def test_downloads_run_in_parallel_and_skip_failures() -> None:

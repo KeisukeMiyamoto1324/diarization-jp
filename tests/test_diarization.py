@@ -16,6 +16,7 @@ from src.audio import DownloadedAudio
 from src.dataset import AudioRecord
 from src.diarization import Diarizer, iter_diarized_audio
 from src.output import save_diarization_results
+from src.progress import DiarizationProgress
 
 
 def test_diarization_batches_and_preserves_record_mapping(monkeypatch: MonkeyPatch) -> None:
@@ -92,7 +93,13 @@ def test_saves_successful_rows_around_an_inference_failure(monkeypatch: MonkeyPa
         for index, record in enumerate(records):
             yield DownloadedAudio(record, np.full(320, index, dtype=np.float32))
 
-    path = asyncio.run(save_diarization_results(iter_diarized_audio(inputs()), tmp_path / "outputs"))
+    progress = DiarizationProgress(total_rows=10)
+    results = iter_diarized_audio(inputs(), on_skip=progress.skip)
+    path = asyncio.run(save_diarization_results(progress.track_results(results), tmp_path / "outputs"))
+    assert progress.tasks[0].completed == 4
+    assert progress.tasks[0].fields == {"successful": 3, "skipped": 1}
+    progress.finish()
+    assert progress.tasks[0].finished
     with pq.ParquetFile(path) as parquet:
         assert [parquet.metadata.row_group(index).num_rows for index in range(parquet.num_row_groups)] == [2, 1]
         table = parquet.read()
