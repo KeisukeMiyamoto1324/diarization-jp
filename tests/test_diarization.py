@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 from nemotron_diarization import PCM, SpeakerSegment
 from pytest import MonkeyPatch
 
-from src import output
+from src import diarization, output
 from src.audio import DownloadedAudio
 from src.dataset import AudioRecord
 from src.diarization import Diarizer, iter_diarized_audio
@@ -29,6 +29,10 @@ def test_diarization_batches_and_preserves_record_mapping(monkeypatch: MonkeyPat
     diarizer.diarize_batch.side_effect = infer
     load_model = Mock(return_value=diarizer)
     monkeypatch.setattr(Diarizer, "from_pretrained", load_model)
+    host_stats = Mock(side_effect=[{"allocated_bytes.current": diarization.PINNED_CACHE_BYTES + 1}, {"allocated_bytes.current": 0}])
+    clear_host_cache = Mock()
+    monkeypatch.setattr(diarization, "host_memory_stats", host_stats)
+    monkeypatch.setattr(diarization._C, "_host_emptyCache", clear_host_cache)
 
     async def inputs() -> AsyncIterator[DownloadedAudio]:
         for audio in audios:
@@ -41,6 +45,7 @@ def test_diarization_batches_and_preserves_record_mapping(monkeypatch: MonkeyPat
 
     asyncio.run(verify())
     load_model.assert_called_once_with(precision="fp16", max_batch_size=16)
+    clear_host_cache.assert_called_once_with()
     batches = [call.args[0] for call in diarizer.diarize_batch.call_args_list]
     assert [len(batch) for batch in batches] == [16, 1]
     assert all(pcm.samples is audio.waveform and pcm.sample_rate == audio.sample_rate for pcm, audio in zip(batches[0] + batches[1], reversed(audios), strict=True))

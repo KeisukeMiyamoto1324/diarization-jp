@@ -7,13 +7,16 @@ from itertools import batched
 
 from aiostream import stream
 from nemotron_diarization import PCM, Diarizer, SpeakerSegment
+from torch import _C
+from torch.cuda.memory import host_memory_stats
 
 from .audio import DownloadedAudio
 from .dataset import AudioRecord
 
 BATCH_SIZE = 16
 WINDOW_SIZE = 2 * BATCH_SIZE
-WINDOW_BYTES = 3 * 1024**3
+WINDOW_BYTES = 1024**3
+PINNED_CACHE_BYTES = 2 * 1024**3
 logger = logging.getLogger(__name__)
 
 
@@ -65,6 +68,11 @@ def _diarize_window(diarizer: Diarizer, window: list[DownloadedAudio]) -> list[D
     results = []
     for batch in batched(ordered, BATCH_SIZE):
         results.extend(_diarize_batch(diarizer, batch))
+        # ---------------------------------------------------------
+        # Release cached pinned host buffers after batches with large waveforms.
+        # ---------------------------------------------------------
+        if host_memory_stats().get("allocated_bytes.current", 0) > PINNED_CACHE_BYTES:
+            _C._host_emptyCache()
     return results
 
 
