@@ -2,11 +2,15 @@ import asyncio
 import wave
 from contextlib import aclosing
 from io import BytesIO
+from threading import Event
 
 import numpy as np
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from numpy.typing import NDArray
+from pytest import MonkeyPatch
 
+from src import audio as audio_module
 from src.audio import iter_downloaded_audio
 from src.dataset import AudioRecord
 
@@ -83,3 +87,42 @@ async def _verify_downloads() -> None:
 
 def test_downloads_run_in_parallel_and_skip_failures() -> None:
     asyncio.run(_verify_downloads())
+
+
+def test_downloads_continue_while_decoder_is_busy(monkeypatch: MonkeyPatch) -> None:
+    release_decode = Event()
+    original_decode = audio_module._decode_audio
+
+    def wait_for_downloads(data: bytes) -> NDArray[np.float32]:
+        assert release_decode.wait(timeout=10)
+        return original_decode(data)
+
+    monkeypatch.setattr(audio_module, "_decode_audio", wait_for_downloads)
+
+    async def verify() -> None:
+        audio_bytes = _wav_bytes()
+        later_download = asyncio.Event()
+
+        async def serve(request: web.Request) -> web.Response:
+            if request.match_info["name"] == "later":
+                later_download.set()
+            return web.Response(body=audio_bytes)
+
+        app = web.Application()
+        app.router.add_get("/{name}", serve)
+        async with TestServer(app) as server:
+            records = [AudioRecord(name, None, None, None, None, str(server.make_url(f"/{name}")), None) for name in ("first", "second", "later")]
+
+            async def consume() -> set[str | None]:
+                async with aclosing(iter_downloaded_audio(records, concurrency=1, decode_workers=1)) as downloads:
+                    return {audio.record.id async for audio in downloads}
+
+            task = asyncio.create_task(consume())
+            try:
+                await asyncio.wait_for(later_download.wait(), timeout=5)
+            finally:
+                release_decode.set()
+                received = await task
+            assert received == {"first", "second", "later"}
+
+    asyncio.run(verify())

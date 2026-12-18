@@ -1,10 +1,12 @@
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 
 import numpy as np
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector
 from aiostream import stream
 from numpy.typing import NDArray
 from torchcodec.decoders import AudioDecoder
@@ -12,6 +14,8 @@ from torchcodec.decoders import AudioDecoder
 from .dataset import AudioRecord
 
 SAMPLE_RATE = 16_000
+DOWNLOAD_BUFFER_BYTES = 256 * 1024**2
+SCHEDULING_WINDOW = 32
 
 
 @dataclass
@@ -19,6 +23,53 @@ class DownloadedAudio:
     record: AudioRecord
     waveform: NDArray[np.float32]
     sample_rate: int = SAMPLE_RATE
+
+
+@dataclass
+class _CompressedAudio:
+    record: AudioRecord
+    data: bytes
+
+
+class _DownloadBuffer:
+    def __init__(self, max_items: int, max_bytes: int) -> None:
+        self._items: deque[_CompressedAudio] = deque()
+        self._size = 0
+        self._max_items = max_items
+        self._max_bytes = max_bytes
+        self._condition = asyncio.Condition()
+        self._closed = False
+        self._error: Exception | None = None
+
+    async def put(self, audio: _CompressedAudio) -> None:
+        size = len(audio.data)
+        async with self._condition:
+            # ---------------------------------------------------------
+            # Let an oversized recording pass when the buffer is empty.
+            # ---------------------------------------------------------
+            await self._condition.wait_for(lambda: not self._items or (len(self._items) < self._max_items and self._size + size <= self._max_bytes))
+            self._items.append(audio)
+            self._size += size
+            self._condition.notify_all()
+
+    async def close(self, error: Exception | None = None) -> None:
+        async with self._condition:
+            self._closed = True
+            self._error = error
+            self._condition.notify_all()
+
+    async def __aiter__(self) -> AsyncIterator[_CompressedAudio]:
+        while True:
+            async with self._condition:
+                await self._condition.wait_for(lambda: bool(self._items) or self._closed)
+                if not self._items:
+                    if self._error is not None:
+                        raise self._error
+                    return
+                audio = self._items.popleft()
+                self._size -= len(audio.data)
+                self._condition.notify_all()
+            yield audio
 
 
 def _decode_audio(data: bytes) -> NDArray[np.float32]:
@@ -29,28 +80,59 @@ def _decode_audio(data: bytes) -> NDArray[np.float32]:
     return waveform
 
 
-async def _download_audio(session: ClientSession, record: AudioRecord) -> DownloadedAudio | None:
+async def _download_audio(session: ClientSession, record: AudioRecord) -> _CompressedAudio | None:
     if not record.audio_url:
         return None
 
     try:
         async with session.get(record.audio_url, raise_for_status=True) as response:
             data = await response.read()
-        waveform = await asyncio.to_thread(_decode_audio, data)
     except (ClientError, OSError, RuntimeError, ValueError, OverflowError):
         return None
+    return _CompressedAudio(record=record, data=data)
 
-    return DownloadedAudio(record=record, waveform=waveform)
+
+async def _decode_download(audio: _CompressedAudio) -> DownloadedAudio | None:
+    try:
+        waveform = await asyncio.to_thread(_decode_audio, audio.data)
+    except (AssertionError, OSError, RuntimeError, ValueError, OverflowError):
+        return None
+    return DownloadedAudio(record=audio.record, waveform=waveform)
 
 
-async def iter_downloaded_audio(records: Iterable[AudioRecord], *, concurrency: int = 8) -> AsyncIterator[DownloadedAudio]:
-    if concurrency < 1:
-        raise ValueError("concurrency must be positive")
-
+async def _fill_download_buffer(records: Iterable[AudioRecord], concurrency: int, buffer: _DownloadBuffer) -> None:
     timeout = ClientTimeout(total=300, connect=10, sock_read=30)
-    async with ClientSession(timeout=timeout) as session:
-        downloads = stream.map(stream.iterate(records), partial(_download_audio, session), ordered=False, task_limit=concurrency)
-        async with downloads.stream() as results:
+    try:
+        connector = TCPConnector(limit=concurrency, limit_per_host=8)
+        async with ClientSession(connector=connector, timeout=timeout) as session:
+            downloads = stream.map(stream.iterate(records), partial(_download_audio, session), ordered=False, task_limit=concurrency)
+            async with downloads.stream() as results:
+                async for audio in results:
+                    if audio is not None:
+                        await buffer.put(audio)
+    except Exception as error:
+        await buffer.close(error)
+    else:
+        await buffer.close()
+
+
+def _prioritize_long_recordings(records: Iterable[AudioRecord]) -> Iterable[AudioRecord]:
+    for window in batched(records, SCHEDULING_WINDOW):
+        yield from sorted(window, key=lambda record: record.duration_seconds or 0, reverse=True)
+
+
+async def iter_downloaded_audio(records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 7) -> AsyncIterator[DownloadedAudio]:
+    if concurrency < 1 or decode_workers < 1:
+        raise ValueError("concurrency and decode_workers must be positive")
+
+    buffer = _DownloadBuffer(max_items=concurrency, max_bytes=DOWNLOAD_BUFFER_BYTES)
+    producer = asyncio.create_task(_fill_download_buffer(_prioritize_long_recordings(records), concurrency, buffer))
+    try:
+        decoded = stream.map(buffer, _decode_download, ordered=False, task_limit=decode_workers)
+        async with decoded.stream() as results:
             async for audio in results:
                 if audio is not None:
                     yield audio
+    finally:
+        producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
