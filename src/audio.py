@@ -1,10 +1,11 @@
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
-from itertools import islice
+from functools import partial
 
 import numpy as np
 from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiostream import stream
 from numpy.typing import NDArray
 from torchcodec.decoders import AudioDecoder
 
@@ -46,25 +47,10 @@ async def iter_downloaded_audio(records: Iterable[AudioRecord], *, concurrency: 
     if concurrency < 1:
         raise ValueError("concurrency must be positive")
 
-    source = iter(records)
-    tasks: set[asyncio.Task[DownloadedAudio | None]] = set()
     timeout = ClientTimeout(total=300, connect=10, sock_read=30)
     async with ClientSession(timeout=timeout) as session:
-        try:
-            for record in islice(source, concurrency):
-                tasks.add(asyncio.create_task(_download_audio(session, record)))
-
-            while tasks:
-                completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in completed:
-                    tasks.remove(task)
-                    record = next(source, None)
-                    if record is not None:
-                        tasks.add(asyncio.create_task(_download_audio(session, record)))
-                    audio = task.result()
-                    if audio is not None:
-                        yield audio
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        downloads = stream.map(stream.iterate(records), partial(_download_audio, session), ordered=False, task_limit=concurrency)
+        async with downloads.stream() as results:
+            async for audio in results:
+                if audio is not None:
+                    yield audio
