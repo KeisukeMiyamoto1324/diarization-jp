@@ -1,6 +1,7 @@
 import asyncio
 import json
-from collections.abc import AsyncIterable, AsyncIterator
+import logging
+from collections.abc import AsyncIterable, AsyncIterator, Iterator
 from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import batched
@@ -14,6 +15,7 @@ from .dataset import AudioRecord
 BATCH_SIZE = 16
 WINDOW_SIZE = 2 * BATCH_SIZE
 WINDOW_BYTES = 3 * 1024**3
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -45,14 +47,29 @@ async def _audio_windows(audios: AsyncIterable[DownloadedAudio]) -> AsyncIterato
         yield window
 
 
+def _diarize_batch(diarizer: Diarizer, batch: tuple[DownloadedAudio, ...]) -> Iterator[DiarizedAudio]:
+    pcm = [PCM(samples=audio.waveform, sample_rate=audio.sample_rate) for audio in batch]
+    try:
+        segments = diarizer.diarize_batch(pcm)
+    except (AssertionError, OSError, OverflowError, RuntimeError, ValueError) as error:
+        if len(batch) == 1:
+            logger.warning("Diarization failed for id=%r: %s", batch[0].record.id, error)
+            return
+    else:
+        yield from (DiarizedAudio(record=audio.record, segments=result) for audio, result in zip(batch, segments, strict=True))
+        return
+
+    midpoint = len(batch) // 2
+    yield from _diarize_batch(diarizer, batch[:midpoint])
+    yield from _diarize_batch(diarizer, batch[midpoint:])
+
+
 def _diarize_window(diarizer: Diarizer, window: list[DownloadedAudio]) -> list[DiarizedAudio]:
     ordered = sorted(window, key=lambda audio: audio.waveform.size / audio.sample_rate, reverse=True)
-    diarized = []
+    results = []
     for batch in batched(ordered, BATCH_SIZE):
-        pcm = [PCM(samples=audio.waveform, sample_rate=audio.sample_rate) for audio in batch]
-        segments = diarizer.diarize_batch(pcm)
-        diarized.extend(DiarizedAudio(record=audio.record, segments=result) for audio, result in zip(batch, segments, strict=True))
-    return diarized
+        results.extend(_diarize_batch(diarizer, batch))
+    return results
 
 
 async def _diarize_on_gpu(diarizer: Diarizer, gpu: asyncio.Lock, window: list[DownloadedAudio]) -> list[DiarizedAudio]:

@@ -7,15 +7,17 @@ from dotenv import load_dotenv
 from src.audio import iter_downloaded_audio
 from src.dataset import load_audio_records
 from src.diarization import iter_diarized_audio
+from src.output import save_diarization_results
 
 
 async def main() -> None:
-    env_path = Path(__file__).with_name(".env")
+    project_dir = Path(__file__).parent
+    env_path = project_dir / ".env"
     load_dotenv(env_path, override=True)
     records = load_audio_records(env_path)
     async with aclosing(iter_diarized_audio(iter_downloaded_audio(records))) as results:
-        async for result in results:
-            print(result.to_json())
+        output_path = await save_diarization_results(results, project_dir / "outputs")
+    print(output_path)
 
 
 if __name__ == "__main__":
