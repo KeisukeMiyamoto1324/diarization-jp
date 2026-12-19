@@ -3,10 +3,11 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
+from io import BytesIO
 from itertools import batched
 
 import numpy as np
-from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, TCPConnector
 from aiostream import stream
 from numpy.typing import NDArray
 from torchcodec.decoders import AudioDecoder
@@ -15,7 +16,8 @@ from .dataset import AudioRecord
 
 SAMPLE_RATE = 16_000
 DOWNLOAD_BUFFER_BYTES = 256 * 1024**2
-MAX_AUDIO_SECONDS = 2 * 60 * 60
+MAX_DOWNLOAD_BYTES = 128 * 1024**2
+MAX_AUDIO_SECONDS = 60 * 60
 SCHEDULING_WINDOW = 32
 
 
@@ -75,17 +77,39 @@ class _DownloadBuffer:
 
 def _decode_audio(data: bytes) -> NDArray[np.float32]:
     decoder = AudioDecoder(data, sample_rate=SAMPLE_RATE, num_channels=1)
-    waveform = decoder.get_all_samples().data.squeeze(0).numpy()
+    duration = decoder.metadata.duration_seconds
+    if duration is not None and duration > MAX_AUDIO_SECONDS:
+        raise ValueError("Audio duration exceeds the limit")
+
+    start = max(0.0, decoder.metadata.begin_stream_seconds or 0.0)
+    sample_seconds = 1 / SAMPLE_RATE
+    stop = start + MAX_AUDIO_SECONDS + sample_seconds
+    samples = decoder.get_samples_played_in_range(start_seconds=start, stop_seconds=stop)
+    waveform = samples.data.squeeze(0).numpy()
+    if waveform.size > MAX_AUDIO_SECONDS * SAMPLE_RATE or samples.pts_seconds + samples.duration_seconds >= stop - sample_seconds / 2:
+        raise ValueError("Audio duration exceeds the limit")
     if not waveform.size or not np.isfinite(waveform).all():
         raise ValueError("Invalid PCM waveform")
     return waveform
 
 
+async def _read_audio_body(response: ClientResponse) -> bytes | None:
+    if response.content_length is not None and response.content_length > MAX_DOWNLOAD_BYTES:
+        return None
+    with BytesIO() as body:
+        async for chunk in response.content.iter_chunked(256 * 1024):
+            if body.tell() + len(chunk) > MAX_DOWNLOAD_BYTES:
+                return None
+            body.write(chunk)
+        return body.getvalue()
+
+
 async def _download_audio(session: ClientSession, record: AudioRecord, *, on_skip: Callable[[AudioRecord], None] | None) -> _CompressedAudio | None:
     try:
-        if record.audio_url and record.duration_seconds is not None and record.duration_seconds <= MAX_AUDIO_SECONDS:
+        if record.audio_url and record.duration_seconds is not None and record.duration_seconds < MAX_AUDIO_SECONDS:
             async with session.get(record.audio_url, raise_for_status=True) as response:
-                return _CompressedAudio(record=record, data=await response.read())
+                if (data := await _read_audio_body(response)) is not None:
+                    return _CompressedAudio(record=record, data=data)
     except (ClientError, OSError, RuntimeError, ValueError, OverflowError):
         pass
     if on_skip is not None:
@@ -100,6 +124,8 @@ async def _decode_download(audio: _CompressedAudio, *, on_skip: Callable[[AudioR
         if on_skip is not None:
             on_skip(audio.record)
         return None
+    finally:
+        audio.data = b""
     return DownloadedAudio(record=audio.record, waveform=waveform)
 
 
@@ -125,7 +151,7 @@ def _prioritize_long_recordings(records: Iterable[AudioRecord]) -> Iterable[Audi
 
 
 async def iter_downloaded_audio(
-    records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 7, on_skip: Callable[[AudioRecord], None] | None = None
+    records: Iterable[AudioRecord], *, concurrency: int = 8, decode_workers: int = 4, on_skip: Callable[[AudioRecord], None] | None = None
 ) -> AsyncIterator[DownloadedAudio]:
     if concurrency < 1 or decode_workers < 1:
         raise ValueError("concurrency and decode_workers must be positive")

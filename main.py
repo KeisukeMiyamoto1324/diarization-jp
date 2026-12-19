@@ -6,7 +6,7 @@ from sqlite3 import DatabaseError
 from src.cli import parse_cli_args
 from src.runner import run_diarization
 
-MAX_INPUT_ROWS = 300_000
+MAX_INPUT_ROWS = 1000_000
 PROJECT_DIR = Path(__file__).resolve().parent
 
 

@@ -1,6 +1,7 @@
 import asyncio
 import wave
 from contextlib import aclosing
+from dataclasses import replace
 from io import BytesIO
 from threading import Event
 
@@ -8,18 +9,19 @@ import numpy as np
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from numpy.typing import NDArray
-from pytest import MonkeyPatch
+from pytest import MonkeyPatch, raises
+from torchcodec.decoders import AudioDecoder
 
 from src import audio as audio_module
 from src.audio import iter_downloaded_audio
 from src.dataset import AudioRecord
 
 
-def _wav_bytes() -> bytes:
+def _wav_bytes(frames: int = 800) -> bytes:
     buffer = BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setparams((2, 2, 8000, 0, "NONE", "not compressed"))
-        wav.writeframes(b"\x00\x10\x00\x20" * 800)
+        wav.writeframes(b"\x00\x10\x00\x20" * frames)
     return buffer.getvalue()
 
 
@@ -92,7 +94,7 @@ def test_downloads_run_in_parallel_and_skip_failures() -> None:
     asyncio.run(_verify_downloads())
 
 
-def test_missing_duration_and_over_two_hours_are_skipped_before_download() -> None:
+def test_missing_duration_and_at_least_one_hour_are_skipped_before_download() -> None:
     async def verify() -> None:
         requested: list[str] = []
         audio_bytes = _wav_bytes()
@@ -104,17 +106,73 @@ def test_missing_duration_and_over_two_hours_are_skipped_before_download() -> No
         app = web.Application()
         app.router.add_get("/{name}", serve)
         async with TestServer(app) as server:
-            durations = {"too-long": 7201, "exact-limit": 7200, "unknown": None}
+            durations = {"too-long": 3601, "exact-limit": 3600, "short-enough": 3599, "unknown": None}
             records = [AudioRecord(name, None, None, None, None, str(server.make_url(f"/{name}")), seconds) for name, seconds in durations.items()]
             skipped: list[AudioRecord] = []
             async with aclosing(iter_downloaded_audio(records, on_skip=skipped.append)) as downloads:
                 results = {audio.record.id async for audio in downloads}
-            assert results == {"exact-limit"}
-            assert requested == ["exact-limit"]
-            assert len(skipped) == 2
-            assert {record.id for record in skipped} == {"too-long", "unknown"}
+            assert results == {"short-enough"}
+            assert requested == ["short-enough"]
+            assert len(skipped) == 3
+            assert {record.id for record in skipped} == {"too-long", "exact-limit", "unknown"}
 
     asyncio.run(verify())
+
+
+def test_download_and_decode_limits_skip_invalid_media(monkeypatch: MonkeyPatch) -> None:
+    exact_duration = _wav_bytes(16_000)
+    too_long = _wav_bytes(16_001)
+    monkeypatch.setattr(audio_module, "MAX_AUDIO_SECONDS", 2)
+    monkeypatch.setattr(audio_module, "MAX_DOWNLOAD_BYTES", len(too_long))
+
+    async def verify() -> None:
+        streamed_skip = asyncio.Event()
+        skipped: list[AudioRecord] = []
+
+        def skip(record: AudioRecord) -> None:
+            skipped.append(record)
+            if record.id == "large-stream":
+                streamed_skip.set()
+
+        async def serve(request: web.Request) -> web.StreamResponse:
+            match request.match_info["name"]:
+                case "large-header":
+                    return web.Response(body=too_long + b"x")
+                case "large-stream":
+                    response = web.StreamResponse()
+                    await response.prepare(request)
+                    await response.write(too_long + b"x")
+                    await asyncio.wait_for(streamed_skip.wait(), timeout=2)
+                    return response
+                case "too-long":
+                    return web.Response(body=too_long)
+            return web.Response(body=exact_duration)
+
+        app = web.Application()
+        app.router.add_get("/{name}", serve)
+        async with TestServer(app) as server:
+            names = ("large-header", "large-stream", "too-long", "exact-duration")
+            records = [AudioRecord(name, None, None, None, None, str(server.make_url(f"/{name}")), 1) for name in names]
+            async with aclosing(iter_downloaded_audio(records, on_skip=skip)) as downloads:
+                results = [(audio.record.id, audio.waveform.size) async for audio in downloads]
+            assert results == [("exact-duration", 32_000)]
+            assert len(skipped) == 3
+            assert {record.id for record in skipped} == set(names[:-1])
+
+    asyncio.run(verify())
+
+
+def test_actual_duration_limit_also_applies_without_container_duration(monkeypatch: MonkeyPatch) -> None:
+    def decoder_without_duration(data: bytes, *, sample_rate: int, num_channels: int) -> AudioDecoder:
+        decoder = AudioDecoder(data, sample_rate=sample_rate, num_channels=num_channels)
+        decoder.metadata = replace(decoder.metadata, duration_seconds=None)
+        return decoder
+
+    monkeypatch.setattr(audio_module, "AudioDecoder", decoder_without_duration)
+    monkeypatch.setattr(audio_module, "MAX_AUDIO_SECONDS", 1)
+    assert audio_module._decode_audio(_wav_bytes(8_000)).size == 16_000
+    with raises(ValueError, match="Audio duration exceeds"):
+        audio_module._decode_audio(_wav_bytes(8_001))
 
 
 def test_downloads_continue_while_decoder_is_busy(monkeypatch: MonkeyPatch) -> None:
